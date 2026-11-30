@@ -1,0 +1,257 @@
+#!/bin/bash
+
+set -euo pipefail
+
+# Defaults
+ARCANE_URL=""
+ARCANE_API_KEY=""
+INSTALL_DIR="/opt/arcane-agent"
+AGENT_NAME="$(hostname)"
+TARGET_USER="${SUDO_USER:-$(whoami)}"
+AGENT_IMAGE="ghcr.io/getarcaneapp/agent:latest"
+
+# GIT VARS
+GIT_OWNER="3gmgithub"
+GIT_REPO="X-Tek_Functions"
+
+#***********************************#
+#   DO NOT CHANGE BELOW THIS LINE   #
+#***********************************#
+
+usage() {
+  cat >&2 <<EOF
+Usage: sudo $0 --api-key <KEY> --arcane-url <URL> [OPTIONS]
+
+Required:
+  --api-key <KEY>         Arcane Manager API key (with environments:create permission)
+  --arcane-url <URL>      Arcane Manager URL (e.g. https://arcane.example.com)
+
+Optional:
+  --install-dir <DIR>     Installation directory (default: /opt/arcane-agent)
+  --agent-name <NAME>     Remote agent name (default: system hostname)
+  --user <USERNAME>       User who will own the install and be added to the docker group
+                          (default: invoking user, or root if run directly as root)
+  -h, --help              Show this help message
+EOF
+  exit 1
+}
+
+# Parse CLI arguments
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --api-key)
+      [[ $# -lt 2 || -z "${2:-}" ]] && { echo "Error: --api-key requires a value." >&2; usage; }
+      ARCANE_API_KEY="$2"
+      shift 2
+      ;;
+    --api-key=*)
+      ARCANE_API_KEY="${1#*=}"
+      shift
+      ;;
+    --arcane-url)
+      [[ $# -lt 2 || -z "${2:-}" ]] && { echo "Error: --arcane-url requires a value." >&2; usage; }
+      ARCANE_URL="$2"
+      shift 2
+      ;;
+    --arcane-url=*)
+      ARCANE_URL="${1#*=}"
+      shift
+      ;;
+    --install-dir)
+      [[ $# -lt 2 || -z "${2:-}" ]] && { echo "Error: --install-dir requires a value." >&2; usage; }
+      INSTALL_DIR="$2"
+      shift 2
+      ;;
+    --install-dir=*)
+      INSTALL_DIR="${1#*=}"
+      shift
+      ;;
+    --agent-name)
+      [[ $# -lt 2 || -z "${2:-}" ]] && { echo "Error: --agent-name requires a value." >&2; usage; }
+      AGENT_NAME="$2"
+      shift 2
+      ;;
+    --agent-name=*)
+      AGENT_NAME="${1#*=}"
+      shift
+      ;;
+    --user)
+      [[ $# -lt 2 || -z "${2:-}" ]] && { echo "Error: --user requires a value." >&2; usage; }
+      TARGET_USER="$2"
+      shift 2
+      ;;
+    --user=*)
+      TARGET_USER="${1#*=}"
+      shift
+      ;;
+    -h|--help)
+      usage
+      ;;
+    *)
+      echo "Error: Unknown option: $1" >&2
+      usage
+      ;;
+  esac
+done
+
+# Validate required arguments
+if [[ -z "${ARCANE_API_KEY}" ]]; then
+  echo "Error: --api-key is required." >&2
+  usage
+fi
+
+if [[ -z "${ARCANE_URL}" ]]; then
+  echo "Error: --arcane-url is required." >&2
+  usage
+fi
+
+# Require root privileges
+if [[ "${EUID}" -ne 0 ]]; then
+  echo "Error: Run this script as root." >&2
+  exit 1
+fi
+
+# Validate target user exists
+if ! id "${TARGET_USER}" &>/dev/null; then
+  echo "Error: User '${TARGET_USER}' does not exist." >&2
+  exit 1
+fi
+TARGET_GROUP="$(id -gn "${TARGET_USER}")"
+
+# Strip trailing slash from ARCANE_URL if present
+ARCANE_URL="${ARCANE_URL%/}"
+
+# Derived paths
+ENV_FILE="${INSTALL_DIR}/.env"
+COMPOSE_FILE="${INSTALL_DIR}/compose.yml"
+
+# Check basic dependencies
+for cmd in curl jq; do
+  if ! command -v "${cmd}" &>/dev/null; then
+    echo "Installing missing dependency: ${cmd}"
+    apt-get update -qq && apt-get install -y -qq "${cmd}"
+  fi
+done
+
+download-lib () {
+    LIB_NAME="${1}"
+    
+    # Download
+    echo "Downloading and adding ${LIB_NAME} to source..."
+    source <(curl -sSL "https://raw.githubusercontent.com/${GIT_OWNER}/${GIT_REPO}/refs/heads/main/${LIB_NAME}")
+}
+
+# Get functions from GIT
+download-lib "docker-func"
+
+# ------------------------------------------------------------------------------
+# 1. Ensure Docker Engine, Docker Compose, and user permissions are configured
+# ------------------------------------------------------------------------------
+setup_docker() {
+  echo "[1/4] Checking Docker and Docker Compose..."
+
+  if ! command -v docker &>/dev/null; then
+    echo "Docker not found. Installing..."
+    install-docker
+  fi
+
+  if [[ "${TARGET_USER}" != "root" ]]; then
+    usermod -aG docker "${TARGET_USER}"
+    echo "Added '${TARGET_USER}' to the docker group."
+  fi
+
+  echo "Docker is installed and running."
+}
+
+# ------------------------------------------------------------------------------
+# 2. Generate a unique enrollment token via the Arcane API
+# ------------------------------------------------------------------------------
+generate_token() {
+  echo "[2/4] Generating enrollment token for host '${AGENT_NAME}'..."
+
+  local response token
+  response="$(curl -fsSL -X POST "${ARCANE_URL}/api/enrollment-tokens" \
+    -H "X-Api-Key: ${ARCANE_API_KEY}" \
+    -H "Content-Type: application/json" \
+    -d "$(jq -nc --arg name "${AGENT_NAME}" '{name: $name, maxUses: 1}')")"
+
+  # Handle common Arcane API response shapes (.data.token or .token)
+  token="$(echo "${response}" | jq -r '.data.token // .token // empty')"
+
+  if [[ -z "${token}" ]]; then
+    echo "Error: Failed to parse enrollment token from API response:" >&2
+    echo "${response}" >&2
+    exit 1
+  fi
+
+  ARCANE_AGENT_TOKEN="${token}"
+  echo "Generated single-use enrollment token for '${AGENT_NAME}'."
+}
+
+# ------------------------------------------------------------------------------
+# 3. Create the .env file in the Compose directory
+# ------------------------------------------------------------------------------
+create_env_file() {
+  echo "[3/4] Creating ${ENV_FILE}..."
+
+  mkdir -p "${INSTALL_DIR}"
+
+  cat > "${ENV_FILE}" <<EOF
+ARCANE_AGENT=true
+ARCANE_AGENT_TRANSPORT=auto
+ARCANE_AGENT_TOKEN=${ARCANE_AGENT_TOKEN}
+ARCANE_MANAGER_API_URL=${ARCANE_URL}
+ARCANE_ENVIRONMENT=production
+EOF
+
+  chown -R "${TARGET_USER}:${TARGET_GROUP}" "${INSTALL_DIR}"
+  chmod 600 "${ENV_FILE}"
+  echo "Created ${ENV_FILE} owned by ${TARGET_USER}:${TARGET_GROUP} (600)."
+}
+
+# ------------------------------------------------------------------------------
+# 4. Create compose.yaml and start the agent container
+# ------------------------------------------------------------------------------
+create_compose() {
+  echo "[4/4] Creating ${COMPOSE_FILE} and starting arcane-agent..."
+
+  cat > "${COMPOSE_FILE}" <<EOF
+services:
+  arcane-agent:
+    image: ${AGENT_IMAGE}
+    container_name: arcane-agent
+    hostname: ${AGENT_NAME}
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - arcane-agent-data:/app/data
+
+volumes:
+  arcane-agent-data:
+EOF
+
+  chown "${TARGET_USER}:${TARGET_GROUP}" "${COMPOSE_FILE}"
+
+  docker compose -f "${COMPOSE_FILE}" pull
+  docker compose -f "${COMPOSE_FILE}" up -d
+  echo "Container arcane-agent started."
+}
+
+# ------------------------------------------------------------------------------
+# Main execution
+# ------------------------------------------------------------------------------
+main() {
+  setup_docker
+  generate_token
+  create_env_file
+  create_compose
+
+  echo "Done. Verify status with: docker compose -f ${COMPOSE_FILE} logs -f"
+  if [[ "${TARGET_USER}" != "root" ]]; then
+    echo "Note: '${TARGET_USER}' must log out and back in for docker group membership to take effect."
+  fi
+}
+
+main "$@"
